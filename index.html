@@ -21,6 +21,11 @@
 .moves{max-height:300px;overflow:auto;display:grid;grid-template-columns:36px 1fr 1fr;gap:3px 7px;font-variant-numeric:tabular-nums}.move-no{color:var(--muted);padding:4px}.analysis{white-space:pre-wrap;color:var(--muted);font-size:14px;overflow-wrap:anywhere}.hint{font-size:12px;margin-top:8px}
 .promotion{display:none;position:fixed;inset:0;background:#0009;z-index:5;align-items:center;justify-content:center}.promotion-box{background:var(--panel);padding:18px;border-radius:12px;display:flex;gap:10px}.promotion-box button{font-size:32px;min-width:58px}
 @media(max-width:800px){body{padding:12px}.layout{grid-template-columns:1fr}.square{font-size:clamp(27px,10vw,62px)}}
+
+.analysis-move{display:block;width:100%;text-align:left;margin:5px 0;padding:9px 11px;border:1px solid #414957;border-radius:7px;background:#202631;color:inherit;cursor:pointer;font:inherit}
+.analysis-move:hover{background:#2a3442}
+.analysis-best{margin:0 0 8px 10px;padding:9px 11px;border-left:3px solid #79a9ff;background:#1b2635;border-radius:4px;white-space:pre-wrap}
+
 </style>
 </head>
 <body>
@@ -108,14 +113,56 @@ function clickSquare(sq){
  if(p&&p.color===game.turn()){selected=sq;targets=game.moves({square:sq,verbose:true}).map(m=>m.to);}
  else{selected=null;targets=[];}render();
 }
+function capturePieceVisual(square){
+ const el=$("board").querySelector(`.square[data-sq="${square}"] .piece-white, .square[data-sq="${square}"] .piece-black`);
+ if(!el)return null;
+ const rect=el.getBoundingClientRect();
+ return {clone:el.cloneNode(true),left:rect.left,top:rect.top,width:rect.width,height:rect.height};
+}
+function animatePieceVisual(visual,to){
+ if(!visual)return;
+ const destination=$("board").querySelector(`.square[data-sq="${to}"] .piece-white, .square[data-sq="${to}"] .piece-black`);
+ const targetRect=$("board").querySelector(`.square[data-sq="${to}"]`)?.getBoundingClientRect();
+ if(!targetRect)return;
+ const clone=visual.clone;
+ clone.style.position="fixed";
+ clone.style.left=visual.left+"px";
+ clone.style.top=visual.top+"px";
+ clone.style.width=visual.width+"px";
+ clone.style.height=visual.height+"px";
+ clone.style.display="flex";
+ clone.style.alignItems="center";
+ clone.style.justifyContent="center";
+ clone.style.fontSize=getComputedStyle($("board")).getPropertyValue("font-size") || "48px";
+ clone.style.lineHeight="1";
+ clone.style.margin="0";
+ clone.style.zIndex="9999";
+ clone.style.pointerEvents="none";
+ clone.style.transition="transform 400ms ease-in-out";
+ clone.style.transform="translate(0px, 0px)";
+ document.body.appendChild(clone);
+ if(destination)destination.style.opacity="0";
+ const dx=(targetRect.left+targetRect.width/2)-(visual.left+visual.width/2);
+ const dy=(targetRect.top+targetRect.height/2)-(visual.top+visual.height/2);
+ requestAnimationFrame(()=>requestAnimationFrame(()=>{
+  clone.style.transform=`translate(${dx}px, ${dy}px)`;
+ }));
+ window.setTimeout(()=>{
+  clone.remove();
+  if(destination)destination.style.opacity="";
+ },420);
+}
+
 function doMove(from,to,prom){
  const p=game.get(from),isProm=p&&p.type==="p"&&((p.color==="w"&&to[1]==="8")||(p.color==="b"&&to[1]==="1"));
  if(isProm&&!prom){promotion={from,to};$("promotion").style.display="flex";return;}
+ const visual=capturePieceVisual(from);
  const m=game.move({from,to,promotion:prom||"q"});
  if(m){
   last={from:m.from,to:m.to};selected=null;targets=[];
   $("analysis").textContent=finished()?"Game finished. You can now analyze it.":"Finish the game to enable analysis.";
   render();
+  animatePieceVisual(visual,to);
   if(mode==="1p"&&!finished()&&game.turn()!==humanColor)botMove();
  }
 }
@@ -209,12 +256,14 @@ function finishBotMove(uci){
  if(!uci||uci==="(none)"||uci==="0000"){render();return;}
  const move={from:uci.slice(0,2),to:uci.slice(2,4)};
  if(uci.length>4)move.promotion=uci[4];
+ const visual=capturePieceVisual(move.from);
  const played=game.move(move);
  if(played){
   last={from:played.from,to:played.to};selected=null;targets=[];
   $("analysis").textContent=finished()?"Game finished. You can now analyze it.":"Finish the game to enable analysis.";
  }
  render();
+ if(played)animatePieceVisual(visual,move.to);
 }
 
 function initEngine(){
@@ -259,13 +308,17 @@ function engineMessage(line){
  }
 
  const m=line.match(/\bscore\s+(cp|mate)\s+(-?\d+)/);
- if(m){const v=Number(m[2]);search.score=m[1]==="cp"?v/100:(v>0?1000-v:-1000-v);}
+ if(m){
+  const v=Number(m[2]);
+  if(m[1]==="cp"){search.score=v/100;search.mate=null;}
+  else{search.mate=v;search.score=v>0?1000-v:-1000-v;}
+ }
 }
 function evaluate(fen,t){
  return new Promise((resolve,reject)=>{
   if(!engineReady)return reject(Error("Stockfish is not ready."));
   if(t!==token||stopFlag)return resolve(null);
-  search={kind:"eval",resolve,score:0};worker.postMessage("position fen "+fen);worker.postMessage("go depth 12");
+  search={kind:"eval",resolve,score:0,mate:null};worker.postMessage("position fen "+fen);worker.postMessage("go depth 12");
  });
 }
 async function analyze(){
@@ -275,25 +328,90 @@ async function analyze(){
  try{
   const replay=new Chess(),positions=[{fen:replay.fen(),move:null}],hist=game.history({verbose:true});
   for(const move of hist){replay.move(move);positions.push({fen:replay.fen(),move});}
-  const evals=[];
+  const evals=[],mates=[],bestMoves=[];
   for(let i=0;i<positions.length;i++){
    if(t!==token||stopFlag)break;
    $("analysis").textContent=`Analyzing position ${i+1} of ${positions.length}…`;
    const result=await evaluate(positions[i].fen,t);
    if(result===null||t!==token||stopFlag)break;
    evals.push(result.score*(i%2===0?1:-1)); // convert side-to-move score to White's perspective
+   mates.push(result.mate);
+   bestMoves.push(result.bestmove);
   }
   if(t!==token||stopFlag){$("analysis").textContent="Analysis stopped.";return;}
   const rows=[];
   for(let i=1;i<positions.length;i++){
    if(evals[i-1]===undefined||evals[i]===undefined)continue;
    const white=i%2===1,loss=white?evals[i-1]-evals[i]:evals[i]-evals[i-1];
-   const label=loss>2?"Blunder":loss>1?"Mistake":loss>.5?"Inaccuracy":loss>.2?"Small inaccuracy":"Best / excellent";
    const move=positions[i].move;
-   rows.push(`${Math.ceil(i/2)}${white?".":"..."} ${move.san} — ${label} (estimated loss: ${Math.max(0,loss).toFixed(2)})`);
+   const mover=white?"w":"b";
+   const pieceValues={p:1,n:3,b:3,r:5,q:9,k:0};
+   const materialFor=(fen,color)=>{
+    const position=new Chess(fen);
+    let total=0;
+    for(const row of position.board())for(const piece of row){
+     if(piece&&piece.color===color)total+=pieceValues[piece.type]||0;
+    }
+    return total;
+   };
+   const materialDrop=materialFor(positions[i-1].fen,mover)-materialFor(positions[i].fen,mover);
+   let label,symbol;
+   if(materialDrop>=1&&loss<=.2){label="Brilliant";symbol="‼";}
+   else if(loss>2){label="Blunder";symbol="??";}
+   else if(loss>1){label="Mistake";symbol="X";}
+   else if(loss>.5){label="Inaccuracy";symbol="?";}
+   else if(loss>.2){label="Great";symbol="!";}
+   else if(loss>.05){label="Excellent";symbol="👍";}
+   else{label="Best";symbol="★";}
+
+   const uci=bestMoves[i-1]||"";
+   let bestSan="Unavailable";
+   if(/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)){
+    try{
+     const before=new Chess(positions[i-1].fen);
+     const best=before.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci.length>4?uci[4]:"q"});
+     if(best)bestSan=best.san;
+    }catch(e){}
+   }
+   const forcedMate=mates[i]!==null&&mates[i]!==undefined;
+   const annotation=forcedMate?" — Checkmate Unavoidable":"";
+   rows.push({
+    title:`${Math.ceil(i/2)}${white?".":"..."} ${move.san} — ${symbol} ${label} (estimated loss: ${Math.max(0,loss).toFixed(2)})${annotation}`,
+    bestSan,uci,positionNumber:i
+   });
   }
-  const final=evals[evals.length-1],summary=final===undefined?"":`Final evaluation (White's perspective): ${final>=0?"+":""}${final.toFixed(2)}\n\n`;
-  $("analysis").textContent=summary+(rows.join("\n")||"No move evaluations returned.");
+  const final=evals[evals.length-1],summary=final===undefined?"":`Final evaluation (White's perspective): ${final>=0?"+":""}${final.toFixed(2)}`;
+  const container=$("analysis");
+  container.replaceChildren();
+  if(summary){
+   const summaryEl=document.createElement("div");
+   summaryEl.textContent=summary;
+   summaryEl.style.marginBottom="10px";
+   container.appendChild(summaryEl);
+  }
+  if(!rows.length){
+   container.appendChild(document.createTextNode("No move evaluations returned."));
+  }else{
+   const tip=document.createElement("div");
+   tip.textContent="Click any move to see the best move Stockfish found in that position.";
+   tip.className="hint";
+   container.appendChild(tip);
+   rows.forEach(row=>{
+    const button=document.createElement("button");
+    button.type="button";
+    button.className="analysis-move";
+    button.textContent=row.title;
+    const detail=document.createElement("div");
+    detail.className="analysis-best";
+    detail.hidden=true;
+    detail.textContent=`Best move instead: ${row.bestSan}${row.uci?" ("+row.uci+")":""}`;
+    button.addEventListener("click",()=>{
+     detail.hidden=!detail.hidden;
+    });
+    container.appendChild(button);
+    container.appendChild(detail);
+   });
+  }
  }catch(e){$("analysis").textContent="Analysis error: "+e.message;}
  finally{if(t===token){running=false;$("stop").disabled=true;render();}}
 }
